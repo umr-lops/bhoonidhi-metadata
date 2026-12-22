@@ -67,9 +67,6 @@ bhoonidhi-metadata = "bhoonidhi_metadata.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/bhoonidhi_metadata"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"src/bhoonidhi_metadata/assets" = "bhoonidhi_metadata/assets"
-
 [tool.ruff]
 line-length = 100
 target-version = "py310"

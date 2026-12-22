@@ -18,7 +18,14 @@ def _close_figures() -> Generator[None, None, None]:
     plt.close("all")
 
 
-def _stats_with_per_day() -> report.CatalogStats:
+def _stats_with_per_day(
+    per_day: list[tuple[dt.date, int]] | None = None,
+) -> report.CatalogStats:
+    per_day = (
+        per_day
+        if per_day is not None
+        else [(dt.date(2026, 12, 21), 92), (dt.date(2026, 12, 22), 22)]
+    )
     return report.CatalogStats(
         mission="NISAR",
         generated_at=dt.datetime(2026, 12, 22, tzinfo=dt.timezone.utc),
@@ -30,9 +37,9 @@ def _stats_with_per_day() -> report.CatalogStats:
         first_day_with_data=dt.date(2026, 12, 21),
         last_day_with_data=dt.date(2026, 12, 22),
         mean_per_day=57.0,
-        busiest_day=92,
-        busiest_day_date=dt.date(2026, 12, 21),
-        per_day=[(dt.date(2026, 12, 21), 92), (dt.date(2026, 12, 22), 22)],
+        busiest_day=92 if per_day else 0,
+        busiest_day_date=dt.date(2026, 12, 21) if per_day else None,
+        per_day=per_day,
         product_mix=[("GSLC", 57), ("RSLC", 57)],
         level_mix=[("L1", 57), ("L2", 57)],
         beam_mix=[("10 MHz, dual-pol VV/VH", 114)],
@@ -64,10 +71,6 @@ def test_fig_volume_empty() -> None:
     matplotlib.use("Agg")
     fig, _ax = plt.subplots(figsize=(9, 4.5))
     try:
-        stats = _stats_with_per_day()
-        empty = report.CatalogStats(
-            **{**stats.__dict__, "per_day": [], "busiest_day": 0, "busiest_day_date": None}
-        )
-        report._fig_volume(empty)
+        report._fig_volume(_stats_with_per_day(per_day=[]))
     finally:
         plt.close(fig)

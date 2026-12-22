@@ -579,7 +579,20 @@ def _map_section(result: ColocationResult, tracks: pd.DataFrame) -> str:
         import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(11, 6))
-        palette = plt.cm.tab10
+        # matplotlib's named colormaps are not in the type stubs of every supported version,
+        # so the tab10 colors are inlined (they are fixed hex values).
+        palette = [
+            "#1f77b4",
+            "#ff7f0e",
+            "#2ca02c",
+            "#d62728",
+            "#9467bd",
+            "#8c564b",
+            "#e377c2",
+            "#7f7f7f",
+            "#bcbd22",
+            "#17becf",
+        ]
         sids = list(tracks["sid"].unique())
         for k, sid in enumerate(sids):
             sub = tracks[tracks["sid"] == sid]
@@ -587,7 +600,7 @@ def _map_section(result: ColocationResult, tracks: pd.DataFrame) -> str:
                 sub["lon"],
                 sub["lat"],
                 "-",
-                color=palette(k % 10),
+                color=palette[k % len(palette)],
                 linewidth=1.2,
                 alpha=0.8,
                 label=f"{sub['name'].iloc[0]} ({sid})",
