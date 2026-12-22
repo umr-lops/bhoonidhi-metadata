@@ -1,0 +1,103 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bhoonidhi-metadata"
+version = "0.1.0"
+description = "Python library and CLI to collect NISAR S-band (SSAR) product metadata from the Bhoonidhi (NRSc) STAC API as daily Parquet catalogs."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "umr-lops", email = "antoine.grouazel@ifremer.fr" }]
+keywords = [
+  "Bhoonidhi",
+  "NRSc",
+  "NISAR",
+  "SAR",
+  "S-band",
+  "metadata",
+  "Parquet",
+  "ocean",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Topic :: Scientific/Engineering",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+requires-python = ">=3.10"
+
+dependencies = [
+  "matplotlib",
+  "pandas",
+  "pyarrow",
+  "pydantic>=2",
+  "pyyaml",
+  "requests",
+  "shapely",
+  "tenacity",
+  "tqdm",
+]
+
+[project.optional-dependencies]
+dev = [
+  "black",
+  "mypy",
+  "pre-commit",
+  "pytest",
+  "pytest-cov",
+  "ruff",
+]
+docs = [
+  "sphinx>=4.5",
+  "sphinx-rtd-theme[sphinx]",
+]
+
+[project.urls]
+repository = "https://github.com/umr-lops/bhoonidhi-metadata"
+
+[project.scripts]
+bhoonidhi-metadata = "bhoonidhi_metadata.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bhoonidhi_metadata"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/bhoonidhi_metadata/assets" = "bhoonidhi_metadata/assets"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+mypy_path = "src"
+packages = ["bhoonidhi_metadata"]
+pretty = true
+show_traceback = true
+allow_redefinition = false
+check_untyped_defs = true
+disallow_any_generics = true
+disallow_incomplete_defs = true
+ignore_missing_imports = true
+implicit_reexport = false
+no_implicit_optional = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "integration: marks tests that hit the live Bhoonidhi API (deselected by default)",
+]

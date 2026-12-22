@@ -1,0 +1,50 @@
+# apptainer definition for bhoonidhi-metadata.
+#
+# Usage (HPC / Airflow):
+#   apptainer build bhoonidhi-metadata.sif apptainer.def
+#   apptainer exec bhoonidhi-metadata.sif bhoonidhi-metadata --help
+#
+# The runscript forwards every argument to the ``bhoonidhi-metadata`` CLI, so the
+# container can be invoked directly:
+#   apptainer run bhoonidhi-metadata.sif harvest --mission NISAR --outputdir /data \
+#       --start 2026-07-14 --stop 2026-07-31 --conf /config/bhoonidhi.yaml
+
+Bootstrap: docker
+From: python:3.12-slim
+
+%environment
+export PYTHONUNBUFFERED=1
+
+%files
+./pyproject.toml /
+./README.md /
+./LICENSE /
+./config.example.yaml /
+./credentials.example.yaml /
+./src /
+
+%post
+# The package version is static (see pyproject.toml), so no git history is needed.
+set -eux
+# Debian slim images ship no git and no compilers are needed because all
+# dependencies are pure-Python or ship wheels.
+python -m pip install --no-cache-dir --upgrade pip
+python -m pip install --no-cache-dir /
+
+%runscript
+exec bhoonidhi-metadata "$@"
+
+%help
+bhoonidhi-metadata container
+=========================
+
+Collects NISAR S-band (SSAR) product metadata from the Bhoonidhi (NRSc) STAC API and writes
+daily Parquet catalogs. Authentication uses a credentials file (see credentials.example.yaml)
+referenced by the main configuration file.
+
+  apptainer exec bhoonidhi-metadata.sif bhoonidhi-metadata harvest --mission NISAR \
+      --outputdir /data/nisar_sband --start 2026-07-14 --stop 2026-07-31 \
+      --conf /config/bhoonidhi-metadata.yaml
+
+Subcommands: harvest, report, cyclones, dashboard. The full CLI is documented in README.md;
+the entry point is ``bhoonidhi_metadata.cli:main``.
