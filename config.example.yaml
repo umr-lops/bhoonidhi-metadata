@@ -1,0 +1,18 @@
+# Main run configuration for bhoonidhi-metadata.
+#
+# Priority: command-line options > values in this file > mission-profile defaults.
+#
+# The Bhoonidhi credentials live in a *separate* file (see credentials.example.yaml)
+# referenced by `credentials` below — never inline the password in this file.
+mission: NISAR
+output_dir: /data/nisar_sband
+log_level: INFO
+# date_range: ["2026-07-14", "2026-07-31"]   # optional; --start/--stop usually come from the CLI
+ocean_wkt: >
+  POLYGON((-180 -90, 180 -90, 180 90, -180 90, -180 -90))
+processing_levels: ["RSLC", "GSLC"]
+max_results: 500
+overwrite: false
+base_url: https://bhoonidhi-api.nrsc.gov.in
+credentials: /config/bhoonidhi-metadata/credentials.yaml
+# token_cache: /config/bhoonidhi-metadata/.credentials.token.json   # default: derived from `credentials`
