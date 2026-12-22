@@ -647,10 +647,19 @@ def _fig_map(catalog: pd.DataFrame) -> None:
         if xs:
             ax.plot(xs, ys, color="#cccccc", linewidth=0.5)
 
+    def _rings(geom: Any) -> list[Any]:
+        """Every ring (exterior + interiors) of a Polygon or MultiPolygon."""
+        if isinstance(geom, shapely.geometry.Polygon):
+            return [geom.exterior] + list(geom.interiors)
+        if isinstance(geom, shapely.geometry.MultiPolygon):
+            return [ring for poly in geom.geoms for ring in _rings(poly)]
+        return []
+
     for shape, product in shapes:
         color = colors.get(product, "#888888")
-        if isinstance(shape, shapely.geometry.Polygon):
-            for ring in [shape.exterior] + list(shape.interiors):
+        rings = _rings(shape)
+        if rings:
+            for ring in rings:
                 coords = list(ring.coords)
                 ax.plot(
                     [c[0] for c in coords],
@@ -659,8 +668,9 @@ def _fig_map(catalog: pd.DataFrame) -> None:
                     linewidth=0.8,
                     alpha=0.7,
                 )
-        else:
+        elif isinstance(shape, shapely.geometry.Point):
             ax.plot(shape.x, shape.y, marker=".", color=color, markersize=3)
+        # Any other geometry type is too rare to be worth rendering.
 
     handles = [
         matplotlib.lines.Line2D([0], [0], color=colors[product], label=product)

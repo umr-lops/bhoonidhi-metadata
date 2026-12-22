@@ -7,6 +7,7 @@ from collections.abc import Generator
 
 import matplotlib
 import matplotlib.pyplot as plt
+import pandas as pd
 import pytest
 
 from bhoonidhi_metadata import report
@@ -72,5 +73,30 @@ def test_fig_volume_empty() -> None:
     fig, _ax = plt.subplots(figsize=(9, 4.5))
     try:
         report._fig_volume(_stats_with_per_day(per_day=[]))
+    finally:
+        plt.close(fig)
+
+
+def test_fig_map_handles_multipolygon_and_point() -> None:
+    """The world map must render Polygon, MultiPolygon and Point footprints.
+
+    Regression: a MultiPolygon footprint raised ``AttributeError: 'MultiPolygon'
+    object has no attribute 'x'`` (the non-Polygon branch assumed a Point).
+    """
+    matplotlib.use("Agg")
+    frame = pd.DataFrame(
+        {
+            "geometry": [
+                "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((2 2, 3 2, 3 3, 2 2)))",
+                "POINT (5 5)",
+                "POLYGON ((10 10, 11 10, 11 11, 10 10))",
+            ],
+            "product_type": ["RSLC", "GSLC", "RSLC"],
+        }
+    )
+    fig, _ax = plt.subplots(figsize=(9, 4.5))
+    try:
+        report._fig_map(frame)
+        fig.canvas.draw()
     finally:
         plt.close(fig)
