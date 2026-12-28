@@ -6,6 +6,7 @@ import datetime as dt
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -97,6 +98,57 @@ def test_colocate_multiple_cyclones_sorted() -> None:
     assert names == ["Alpha", "Zeta"]
 
 
+def test_colocate_old_point_inside_does_not_hide_other_cyclone() -> None:
+    """A cyclone that crossed the footprint weeks earlier must not mask a current one."""
+    catalog = make_catalog_frame(rows=1)
+    tracks = _tracks(
+        [
+            ("al012026", "Old", "2026-06-01T12:00:00", 10.5, 45.5),
+            ("al022026", "Current", "2026-07-18T12:30:00", 11.1, 45.5),
+        ]
+    )
+    result = cyclones.colocate(catalog, tracks, max_dist_km=100.0, max_dt_hours=6.0)
+    assert list(result.colocations["cyclone_name"]) == ["Current"]
+
+
+def test_colocate_inside_cyclone_does_not_hide_neighbour() -> None:
+    catalog = make_catalog_frame(rows=1)
+    tracks = _tracks(
+        [
+            ("al012026", "Inside", "2026-07-18T12:00:00", 10.5, 45.5),
+            ("al022026", "Near", "2026-07-18T12:30:00", 11.1, 45.5),
+        ]
+    )
+    result = cyclones.colocate(catalog, tracks, max_dist_km=100.0, max_dt_hours=6.0)
+    assert list(result.colocations["cyclone_name"]) == ["Inside", "Near"]
+
+
+def test_colocate_thresholds_apply_to_the_same_point() -> None:
+    """Close in space at one date and close in time far away is not a colocation."""
+    catalog = make_catalog_frame(rows=1)
+    tracks = _tracks(
+        [
+            ("al022026", "Testcyc", "2026-07-14T12:00:00", 11.1, 45.5),  # near, 4 days before
+            ("al022026", "Testcyc", "2026-07-18T12:00:00", 14.0, 45.5),  # in time, ~236 km
+        ]
+    )
+    result = cyclones.colocate(catalog, tracks, max_dist_km=100.0, max_dt_hours=6.0)
+    assert result.colocations.empty
+    wider = cyclones.colocate(catalog, tracks, max_dist_km=300.0, max_dt_hours=6.0)
+    assert wider.colocations.iloc[0]["dtk_min_dist_km"] == pytest.approx(234, abs=4)
+
+
+@pytest.mark.parametrize(("lon", "expected"), [(-179.5, 0.0), (-178.9, 11.1), (179.5, 0.0)])
+def test_colocate_across_dateline(lon: float, expected: float) -> None:
+    """Footprints crossing the dateline are written with longitudes beyond 180."""
+    catalog = make_catalog_frame(rows=1)
+    catalog.loc[0, "geometry"] = "POLYGON ((179 0, 181 0, 181 1, 179 1, 179 0))"
+    tracks = _tracks([("wp022026", "Testcyc", "2026-07-18T12:30:00", lon, 0.5)])
+    result = cyclones.colocate(catalog, tracks, max_dist_km=100.0, max_dt_hours=6.0)
+    assert len(result.colocations) == 1
+    assert result.colocations.iloc[0]["dtk_min_dist_km"] == pytest.approx(expected, abs=0.2)
+
+
 def test_write_reports(tmp_path: Path) -> None:
     catalog = make_catalog_frame(rows=1)
     tracks = _tracks([("al022026", "Testcyc", "2026-07-18T12:30:00", 10.5, 45.5)])
@@ -150,9 +202,10 @@ def test_fetch_tracks_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_haversine_known_distance() -> None:
     # 1° of latitude ≈ 111.19 km.
-    d = cyclones._haversine_km(0.0, 0.0, 0.0, 1.0)
-    assert d == pytest.approx(111.19, abs=0.5)
-    assert cyclones._haversine_km(0.0, 0.0, 0.0, 0.0) == 0.0
+    zero = np.array([0.0])
+    d = cyclones._haversine_km_matrix(zero, zero, np.array([0.0, 0.0]), np.array([1.0, 0.0]))
+    assert d[0, 0] == pytest.approx(111.19, abs=0.5)
+    assert d[0, 1] == 0.0
 
 
 def test_cyclone_year_from_sid() -> None:

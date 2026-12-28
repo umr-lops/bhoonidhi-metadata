@@ -7,13 +7,14 @@ and produces:
 * a colocation table (one row per granule × cyclone pair close enough in space and time),
   with the same columns as the reference ``nisar_datatakes_close_to_tc.csv``
   (``granule_id, cyclone_name, cyclone_year, sid, datatake_id, dtk_min_dist_km, dtk_dt_min``);
-* a self-contained HTML report (KPIs, per-cyclone summary, detail table, track + footprint
-  map).
+* a self-contained HTML report (KPIs, per-cyclone summary, detail table, map of the
+  tracks and colocalized granules).
 
-Distance: minimum great-circle distance between the granule footprint (boundary sampled) and
-the cyclone track points; time: signed minimum offset (hours) between the granule center time
-and the track point times (negative = the granule was acquired before the closest track
-point).
+A track point matches a granule when it is within **both** the temporal threshold (around the
+granule center time) and the spatial threshold (great-circle distance to the footprint, 0
+inside it). For each granule x cyclone pair the table gives, over the matching points only,
+the minimum distance and the signed offset of smallest magnitude, in hours (negative = the
+granule was acquired before that track point).
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from __future__ import annotations
 import datetime as dt
 import io
 import logging
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,9 +36,11 @@ import html
 import numpy as np
 import pandas as pd
 import requests
+import shapely
 import shapely.errors
 import shapely.geometry
 import shapely.wkt
+from numpy.typing import NDArray
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from bhoonidhi_metadata.profiles.nisar import parse_granule_name
@@ -69,6 +71,8 @@ class ColocationResult:
     generated_at: dt.datetime
     max_dist_km: float
     max_dt_hours: float
+    #: ``(lon, lat)`` of one footprint corner per colocalized granule, for the map.
+    granule_points: tuple[tuple[float, float], ...] = ()
 
 
 # --- Track fetching -------------------------------------------------------------
@@ -143,8 +147,9 @@ def colocate(
 ) -> ColocationResult:
     """Match catalog granules against cyclone track points.
 
-    A granule is colocalized with a cyclone when the minimum footprint-to-track distance is
-    below ``max_dist_km`` **and** the minimum |time offset| is below ``max_dt_hours``.
+    A granule is colocalized with a cyclone when at least one track point is **at the same
+    time** within ``max_dt_hours`` of the granule center time and within ``max_dist_km`` of its
+    footprint. A point close in space but at another date (or the reverse) never counts.
 
     Args:
         catalog: the combined NISAR catalog (columns ``granule_id``, ``geometry`` WKT,
@@ -168,25 +173,26 @@ def colocate(
             max_dt_hours=max_dt_hours,
         )
 
-    granules = _prepare_granules(catalog)
+    points = _track_points(tracks)
     rows: list[dict[str, Any]] = []
-    for granule in granules:
+    located: list[tuple[float, float]] = []
+    for granule in _prepare_granules(catalog):
         if granule is None:
             continue
-        for dist_km, sub in _cyclones_near(granule, tracks, max_dist_km):
-            center = granule.center_time
-            offset_h = _min_signed_offset_hours(center, sub["date"].to_numpy())
-            if offset_h is None or abs(offset_h) > max_dt_hours:
-                continue
+        matches = _match_granule(granule, points, max_dist_km, max_dt_hours)
+        if matches:
+            lon, lat = granule.boundary[0]
+            located.append(((lon + 180.0) % 360.0 - 180.0, lat))
+        for sid, dist_km, offset_h in matches:
             rows.append(
                 {
                     "granule_id": granule.granule_id,
-                    "cyclone_name": str(sub["name"].iloc[0]),
-                    "cyclone_year": _cyclone_year(str(sub["sid"].iloc[0])),
-                    "sid": str(sub["sid"].iloc[0]),
+                    "cyclone_name": points.names[sid],
+                    "cyclone_year": _cyclone_year(sid),
+                    "sid": sid,
                     "datatake_id": granule.datatake_id,
-                    "dtk_min_dist_km": round(float(dist_km), 1),
-                    "dtk_dt_min": round(float(offset_h), 2),
+                    "dtk_min_dist_km": round(dist_km, 1),
+                    "dtk_dt_min": round(offset_h, 2),
                 }
             )
 
@@ -202,6 +208,7 @@ def colocate(
         generated_at=dt.datetime.now(dt.timezone.utc),
         max_dist_km=max_dist_km,
         max_dt_hours=max_dt_hours,
+        granule_points=tuple(located),
     )
 
 
@@ -291,108 +298,98 @@ def _sample_boundary(shape: shapely.geometry.BaseGeometry) -> list[tuple[float, 
     return points
 
 
-def _cyclones_near(
-    granule: _Granule, tracks: pd.DataFrame, max_dist_km: float
-) -> list[tuple[float, pd.DataFrame]]:
-    """The cyclones whose track points come within ``max_dist_km`` of the granule.
+@dataclass(frozen=True)
+class _TrackPoints:
+    """Track points as time-sorted numpy arrays (fast time-window slicing)."""
+
+    seconds: NDArray[np.float64]  # unix epoch
+    lons: NDArray[np.float64]
+    lats: NDArray[np.float64]
+    sids: NDArray[np.object_]
+    names: dict[str, str]
+
+
+def _track_points(tracks: pd.DataFrame) -> _TrackPoints:
+    """Sort the track points by time and extract them as arrays."""
+    ordered = tracks.sort_values("date", kind="stable")
+    epoch = pd.Timestamp(0, tz="UTC")
+    seconds = (pd.to_datetime(ordered["date"], utc=True) - epoch).dt.total_seconds()
+    sids = ordered["sid"].astype(str)
+    return _TrackPoints(
+        seconds=seconds.to_numpy(dtype=float),
+        lons=ordered["lon"].to_numpy(dtype=float),
+        lats=ordered["lat"].to_numpy(dtype=float),
+        sids=sids.to_numpy(dtype=object),
+        names=dict(zip(sids, ordered["name"].astype(str), strict=True)),
+    )
+
+
+def _match_granule(
+    granule: _Granule, points: _TrackPoints, max_dist_km: float, max_dt_hours: float
+) -> list[tuple[str, float, float]]:
+    """The cyclones with a track point within both thresholds of the granule.
 
     Returns:
-        One ``(min_dist_km, cyclone_track_points)`` pair per matching cyclone, where
-        ``cyclone_track_points`` is the sub-frame of every track point of that cyclone in the
-        (bbox pre-filtered) selection — used to compute the minimum time offset.
+        One ``(sid, min_dist_km, signed_offset_hours)`` tuple per matching cyclone.
     """
-    lons = tracks["lon"].to_numpy(dtype=float)
-    lats = tracks["lat"].to_numpy(dtype=float)
-    sids = tracks["sid"].to_numpy()
-    orig_index = tracks.index.to_numpy()
-
-    # Coarse bbox pre-filter: the granule bbox inflated by the threshold (in degrees).
-    min_lon, min_lat, max_lon, max_lat = _granule_bbox(granule)
-    dlat = max_dist_km / 111.0
-    dlon = max_dist_km / max(111.0 * math.cos(math.radians((min_lat + max_lat) / 2)), 1.0)
-    mask = (
-        (lons >= min_lon - dlon)
-        & (lons <= max_lon + dlon)
-        & (lats >= min_lat - dlat)
-        & (lats <= max_lat + dlat)
-    )
-    if not mask.any():
+    center_s = granule.center_time.timestamp()
+    pad_s = max_dt_hours * 3600.0
+    first = int(np.searchsorted(points.seconds, center_s - pad_s, side="left"))
+    last = int(np.searchsorted(points.seconds, center_s + pad_s, side="right"))
+    if first == last or not granule.boundary:
         return []
+    lons, lats = points.lons[first:last], points.lats[first:last]
+    boundary = np.asarray(granule.boundary, dtype=float)
 
-    sel_lons = lons[mask]
-    sel_lats = lats[mask]
-    sel_sids = sids[mask]
-    sel = tracks.iloc[orig_index[mask]]
+    # Coarse filter on a circle enclosing the footprint: great-circle distances have no
+    # special case at the dateline or near the poles, unlike a lon/lat box.
+    mid = boundary[:1]
+    radius = _haversine_km_matrix(mid[:, 0], mid[:, 1], boundary[:, 0], boundary[:, 1]).max()
+    to_mid = _haversine_km_matrix(lons, lats, mid[:, 0], mid[:, 1])[:, 0]
+    near = np.flatnonzero(to_mid <= max_dist_km + radius)
+    if near.size == 0:
+        return []
+    lons, lats = lons[near], lats[near]
 
-    # Point-in-polygon containment → distance 0 for every cyclone with a point inside.
+    dist = _haversine_km_matrix(lons, lats, boundary[:, 0], boundary[:, 1]).min(axis=1)
     if granule.polygon is not None:
-        from shapely import points as shapely_points
+        # Footprints crossing the dateline extend beyond +/-180: test every lon alias.
+        for shift in (-360.0, 0.0, 360.0):
+            inside = granule.polygon.contains(shapely.points(lons + shift, lats))
+            dist[np.asarray(inside, dtype=bool)] = 0.0
 
-        sel_points = shapely_points(sel_lons, sel_lats)
-        inside = np.asarray(granule.polygon.contains(sel_points), dtype=bool)
-        if inside.any():
-            inside_sids = set(sel.loc[inside, "sid"])
-            return [(0.0, sel[sel["sid"] == sid]) for sid in inside_sids]
-
-    # Otherwise: minimum haversine distance to the sampled boundary, per cyclone.
-    boundary_lons = [p[0] for p in granule.boundary]
-    boundary_lats = [p[1] for p in granule.boundary]
-    best: dict[str, float] = {}
-    for i in range(len(sel_lons)):
-        dist = _min_haversine_to_boundary(
-            float(sel_lons[i]), float(sel_lats[i]), boundary_lons, boundary_lats
-        )
-        if dist > max_dist_km:
-            continue
-        sid = str(sel_sids[i])
-        current = best.get(sid)
-        if current is None or dist < current:
-            best[sid] = dist
-    return [(dist, sel[sel["sid"] == sid]) for sid, dist in best.items()]
+    keep = dist <= max_dist_km
+    dist = dist[keep]
+    sids = points.sids[first:last][near][keep]
+    offsets = (center_s - points.seconds[first:last][near][keep]) / 3600.0
+    matches: list[tuple[str, float, float]] = []
+    for sid in dict.fromkeys(sids.tolist()):
+        own = sids == sid
+        own_offsets = offsets[own]
+        closest = int(np.argmin(np.abs(own_offsets)))
+        matches.append((str(sid), float(dist[own].min()), float(own_offsets[closest])))
+    return matches
 
 
-def _granule_bbox(granule: _Granule) -> tuple[float, float, float, float]:
-    if granule.polygon is not None:
-        minx, miny, maxx, maxy = granule.polygon.bounds
-        return minx, miny, maxx, maxy
-    lons = [p[0] for p in granule.boundary]
-    lats = [p[1] for p in granule.boundary]
-    return min(lons), min(lats), max(lons), max(lats)
+def _haversine_km_matrix(
+    lons: NDArray[np.float64],
+    lats: NDArray[np.float64],
+    blons: NDArray[np.float64],
+    blats: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Great-circle distances (km) between two sets of (lon, lat) points.
 
-
-def _min_haversine_to_boundary(
-    lon: float, lat: float, boundary_lons: list[float], boundary_lats: list[float]
-) -> float:
-    """Minimum great-circle distance (km) from a point to a sampled boundary."""
-    best = math.inf
-    for blon, blat in zip(boundary_lons, boundary_lats, strict=True):
-        d = _haversine_km(lon, lat, blon, blat)
-        if d < best:
-            best = d
-    return best
-
-
-def _haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
-    """Great-circle distance in km between two (lon, lat) points."""
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = phi2 - phi1
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    return 2 * _EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
-
-
-def _min_signed_offset_hours(center: dt.datetime, point_dates: Any) -> float | None:
-    """Signed minimum |offset| (hours) between ``center`` and the track point times.
-
-    The sign follows the closest point: negative when the granule center precedes the
-    closest track point (the granule was acquired before the cyclone position).
+    Returns:
+        An ``(len(lons) x len(blons))`` matrix: entry ``[i, j]`` is the distance
+        between point ``i`` of the first set and point ``j`` of the second.
     """
-    if len(point_dates) == 0:
-        return None
-    center_ts = pd.Timestamp(center)
-    offsets = (center_ts - pd.to_datetime(point_dates, utc=True)).total_seconds() / 3600.0
-    idx = int(np.argmin(np.abs(offsets)))
-    return float(offsets[idx])
+    phi1 = np.radians(lats)[:, None]
+    phi2 = np.radians(blats)[None, :]
+    dphi = phi2 - phi1
+    dlambda = np.radians(lons[:, None] - blons[None, :])
+    a = np.sin(dphi / 2) ** 2 + np.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2) ** 2
+    distance = 2.0 * _EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+    return np.asarray(distance, dtype=float)
 
 
 def _cyclone_year(sid: str) -> int | str:
@@ -579,45 +576,50 @@ def _map_section(result: ColocationResult, tracks: pd.DataFrame) -> str:
         import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(11, 6))
-        # matplotlib's named colormaps are not in the type stubs of every supported version,
-        # so the tab10 colors are inlined (they are fixed hex values).
-        palette = [
-            "#1f77b4",
-            "#ff7f0e",
-            "#2ca02c",
-            "#d62728",
-            "#9467bd",
-            "#8c564b",
-            "#e377c2",
-            "#7f7f7f",
-            "#bcbd22",
-            "#17becf",
-        ]
-        sids = list(tracks["sid"].unique())
-        for k, sid in enumerate(sids):
+        # A season holds dozens of cyclones: only the colocalized ones are colored and named.
+        matched = set(result.colocations["sid"])
+        if result.granule_points:
+            points = np.asarray(result.granule_points, dtype=float)
+            ax.plot(points[:, 0], points[:, 1], ".", color="#ff7f0e", markersize=3, zorder=1)
+        for sid in tracks["sid"].unique():
             sub = tracks[tracks["sid"] == sid]
+            # Break the line where the track crosses the dateline.
+            lon = sub["lon"].to_numpy(dtype=float)
+            lat = sub["lat"].to_numpy(dtype=float)
+            cuts = np.flatnonzero(np.abs(np.diff(lon)) > 180.0) + 1
             ax.plot(
-                sub["lon"],
-                sub["lat"],
+                np.insert(lon, cuts, np.nan),
+                np.insert(lat, cuts, np.nan),
                 "-",
-                color=palette[k % len(palette)],
-                linewidth=1.2,
-                alpha=0.8,
-                label=f"{sub['name'].iloc[0]} ({sid})",
+                color="#5b2a91" if sid in matched else "#c9ced6",
+                linewidth=1.4 if sid in matched else 0.8,
+                zorder=3 if sid in matched else 2,
             )
+            if sid in matched:
+                middle = len(lon) // 2
+                ax.annotate(
+                    str(sub["name"].iloc[0]),
+                    (lon[middle], lat[middle]),
+                    xytext=(3, 3),
+                    textcoords="offset points",
+                    fontsize=6,
+                    zorder=4,
+                )
         ax.set_xlim(-180, 180)
-        ax.set_ylim(-90, 90)
+        ax.set_ylim(-60, 60)
+        ax.grid(color="#eef0f3", linewidth=0.6)
         ax.set_xlabel("Longitude")
         ax.set_ylabel("Latitude")
         ax.set_title("Tropical cyclone tracks (CyclObs ATCF) — NISAR S-band colocation window")
-        ax.legend(fontsize=7, loc="best")
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
         plt.close(fig)
         data = base64.b64encode(buf.getvalue()).decode("ascii")
         return (
             "<section><h2>Tracks</h2>"
-            f'<figure><img src="data:image/png;base64,{data}" alt="cyclone tracks"></figure>'
+            f'<figure><img src="data:image/png;base64,{data}" alt="cyclone tracks">'
+            "<figcaption>Purple: cyclones with at least one colocalized granule; grey: other "
+            "cyclones of the window; orange: colocalized granules.</figcaption></figure>"
             "</section>\n"
         )
     except Exception as exc:  # noqa: BLE001 - a failing figure must not kill the report.
@@ -634,12 +636,12 @@ def _method_section(result: ColocationResult) -> str:
         "<li>Catalog: Bhoonidhi NISAR S-band (SSAR) daily Parquet files (RSLC + GSLC).</li>"
         "<li>Tracks: CyclObs ATCF best-track points, 15-min sampling "
         "(cyclobs.ifremer.fr/app/api/track).</li>"
-        f"<li>A granule is colocalized with a cyclone when the minimum footprint-to-track "
-        f"distance ≤ {result.max_dist_km:.0f} km and the minimum |time offset| between the "
-        f"granule center time and a track point ≤ {result.max_dt_hours:.0f} h.</li>"
-        "<li>``dtk_min_dist_km``: minimum great-circle distance between the granule footprint "
-        "and the cyclone track. ``dtk_dt_min``: signed minimum offset in hours (negative = "
-        "the granule was acquired before the closest track point).</li>"
+        f"<li>A granule is colocalized with a cyclone when at least one track point is both "
+        f"within {result.max_dist_km:.0f} km of the footprint and within "
+        f"{result.max_dt_hours:.0f} h of the granule center time.</li>"
+        "<li>``dtk_min_dist_km``: minimum great-circle distance to the footprint over these "
+        "points (0 inside). ``dtk_dt_min``: signed offset of smallest magnitude over these "
+        "points, in hours (negative = the granule was acquired before the track point).</li>"
         "</ul></section>\n"
     )
 
