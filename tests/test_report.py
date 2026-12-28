@@ -7,6 +7,7 @@ from collections.abc import Generator
 
 import matplotlib
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -77,26 +78,17 @@ def test_fig_volume_empty() -> None:
         plt.close(fig)
 
 
-def test_fig_map_handles_multipolygon_and_point() -> None:
-    """The world map must render Polygon, MultiPolygon and Point footprints.
-
-    Regression: a MultiPolygon footprint raised ``AttributeError: 'MultiPolygon'
-    object has no attribute 'x'`` (the non-Polygon branch assumed a Point).
-    """
-    matplotlib.use("Agg")
+def test_polarization_counts_reads_parquet_arrays() -> None:
+    """Regression: numpy arrays (Parquet list columns) were ignored, the panel said "No data"."""
     frame = pd.DataFrame(
-        {
-            "geometry": [
-                "MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((2 2, 3 2, 3 3, 2 2)))",
-                "POINT (5 5)",
-                "POLYGON ((10 10, 11 10, 11 11, 10 10))",
-            ],
-            "product_type": ["RSLC", "GSLC", "RSLC"],
-        }
+        {"polarization": [np.array(["HH", "HV"]), ["HH", "HV"], np.array(["HH"]), None]}
     )
-    fig, _ax = plt.subplots(figsize=(9, 4.5))
-    try:
-        report._fig_map(frame)
-        fig.canvas.draw()
-    finally:
-        plt.close(fig)
+    assert report._polarization_counts(frame) == [("HH/HV", 2), ("HH", 1)]
+
+
+def test_mix_section_is_text() -> None:
+    text = report._mix_section([("Beam <mode>", [("37 MHz", 3), ("10 MHz", 1)]), ("Empty", [])])
+    assert "<img" not in text
+    assert "Beam &lt;mode&gt;" in text
+    assert "75.0%" in text
+    assert "No data" in text

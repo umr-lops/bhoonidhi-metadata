@@ -96,7 +96,8 @@ Precedence is **CLI > `--conf` file > mission profile defaults**.
 ### CLI — `report`
 
 Render a self-contained HTML report on a directory of daily Parquet catalogs (read-only, no API
-calls, no JavaScript in the output):
+calls). The footprint map is interactive (Leaflet, inlined): zoom, filters by mode / product / pass,
+details per frame:
 
 ```bash
 bhoonidhi-metadata report \

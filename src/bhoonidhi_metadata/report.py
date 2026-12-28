@@ -2,8 +2,8 @@
 
 Reads every ``*.parquet`` file of a catalog directory, aggregates statistics (daily volume,
 product/mode/polarization mixes, geometry quality) and renders a self-contained HTML page
-(inline CSS, matplotlib figures inlined as base64 PNG data URIs, no JavaScript, no external
-assets). Mirrors the approach of the sibling ``metadata-asf`` report.
+(inline CSS and JavaScript, the volume figure as a base64 PNG). The footprint map is interactive
+(see :mod:`bhoonidhi_metadata.footprint_map`); only its background tiles come from the network.
 """
 
 from __future__ import annotations
@@ -23,13 +23,15 @@ import matplotlib
 matplotlib.use("Agg")  # headless: the report is rendered on the HPC without a display.
 
 import matplotlib.dates as mdates
-import matplotlib.lines
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import shapely.errors
 import shapely.geometry
 import shapely.ops
 import shapely.wkt
+
+from bhoonidhi_metadata.footprint_map import render_map
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +154,8 @@ def render_report_html(stats: CatalogStats, *, catalog: pd.DataFrame | None = No
             from its ``geometry`` column.
 
     Returns:
-        The full HTML page as a string (UTF-8, inline CSS, figures inlined as base64 PNG data
-        URIs, no JavaScript, no external assets).
+        The full HTML page as a string (UTF-8; styles, scripts and data are inlined, only the
+        map background tiles are fetched by the browser).
     """
     parts: list[str] = [
         _doctype(),
@@ -162,20 +164,20 @@ def render_report_html(stats: CatalogStats, *, catalog: pd.DataFrame | None = No
         _kpi_cards(stats),
         _volume_section(stats, _safe_figure("volume", lambda: _fig_volume(stats))),
     ]
-    mix_panels: list[tuple[str, list[tuple[str, int]]]] = [
-        ("Product type", stats.product_mix),
-        ("Processing level", stats.level_mix),
-        ("Beam / mode", stats.beam_mix),
-        ("Polarization", stats.polarization_mix),
-    ]
-    mix_figs = {
-        title: _safe_figure(f"mix:{title}", _mix_draw(title, items)) for title, items in mix_panels
-    }
-    parts.append(_mix_section(stats, mix_figs))
+    parts.append(
+        _mix_section(
+            [
+                ("Product type", stats.product_mix),
+                ("Processing level", stats.level_mix),
+                ("Beam / mode", stats.beam_mix),
+                ("Polarization", stats.polarization_mix),
+            ]
+        )
+    )
     has_geom = catalog is not None and not catalog.empty and "geometry" in catalog.columns
     if has_geom:
         assert catalog is not None
-        map_html = _safe_figure("map", _map_draw(catalog), dpi=180)
+        map_html = _safe_map(catalog)
     else:
         map_html = ""
     parts.append(_geometry_section(stats, map_html))
@@ -354,20 +356,20 @@ def _value_counts(frame: pd.DataFrame, column: str) -> list[tuple[str, int]]:
 
 
 def _polarization_counts(frame: pd.DataFrame) -> list[tuple[str, int]]:
-    """Polarization mix, with list-valued cells exploded to their letters."""
+    """Polarization mix, one entry per channel combination (e.g. ``HH/HV``)."""
     if frame.empty or "polarization" not in frame.columns:
         return []
-    letters: list[str] = []
-    for value in frame["polarization"].dropna():
-        if isinstance(value, str):
-            letters.append(value)
-        elif isinstance(value, (list, tuple)):
-            letters.extend(str(item) for item in value)
-    if not letters:
-        return []
     counts: dict[str, int] = {}
-    for letter in letters:
-        counts[letter] = counts.get(letter, 0) + 1
+    for value in frame["polarization"]:
+        # Parquet list columns come back as numpy arrays.
+        if isinstance(value, str):
+            label = value
+        elif isinstance(value, (list, tuple, np.ndarray)):
+            label = "/".join(str(item) for item in value)
+        else:
+            continue
+        if label:
+            counts[label] = counts.get(label, 0) + 1
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
 
@@ -431,7 +433,24 @@ th { color: #5a6472; font-weight: 600; }
 figure { margin: 16px 0; text-align: center; }
 figure img { max-width: 100%; height: auto; border: 1px solid #e3e6ea; border-radius: 4px; }
 figcaption { font-size: 12px; color: #5a6472; margin-top: 4px; }
-.mix-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.mix-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+            gap: 24px 40px; }
+.mix h3 { font-size: 15px; margin: 0 0 6px; }
+.mix table { font-size: 14px; }
+.mix td { padding: 5px 8px 5px 0; border: 0; }
+.mix td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mix td.bar { width: 40%; }
+.mix td.bar div { background: #2370cd; height: 14px; border-radius: 0 4px 4px 0; min-width: 2px; }
+#fp-map { height: 600px; border: 1px solid #e3e6ea; border-radius: 4px; background: #f6f8fa; }
+.fp-controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center;
+               font-size: 14px; margin-bottom: 10px; }
+.fp-controls select, .fp-controls button { font: inherit; padding: 3px 8px; }
+.fp-note { font-size: 13px; color: #5a6472; }
+.fp-legend { background: #fff; padding: 8px 10px; border-radius: 4px; border: 1px solid #cfd5dc;
+             font-size: 12px; line-height: 1.6; }
+.fp-legend i { display: inline-block; width: 14px; height: 10px; margin-right: 6px; }
+.leaflet-popup-content table { font-size: 12px; }
+.leaflet-popup-content th, .leaflet-popup-content td { padding: 3px 6px; }
 footer { text-align: center; color: #8a93a0; font-size: 12px; padding: 16px; }
 .empty { color: #8a93a0; font-style: italic; }
 </style>
@@ -507,9 +526,25 @@ def _volume_section(stats: CatalogStats, fig_html: str) -> str:
     )
 
 
-def _mix_section(stats: CatalogStats, mix_figs: dict[str, str]) -> str:
-    panels = "".join(f"<figure>{fig}</figure>" for fig in mix_figs.values())
-    return f'<section><h2>Acquisition mix</h2><div class="mix-grid">{panels}</div></section>\n'
+def _mix_section(panels: list[tuple[str, list[tuple[str, int]]]]) -> str:
+    """The acquisition mix as HTML bars: real text, so it stays sharp at any zoom."""
+    body = "".join(_mix_panel(title, items) for title, items in panels)
+    return f'<section><h2>Acquisition mix</h2><div class="mix-grid">{body}</div></section>\n'
+
+
+def _mix_panel(title: str, items: list[tuple[str, int]]) -> str:
+    """One mix panel: a table row with a bar, the count and the share per value."""
+    if not items:
+        return f'<div class="mix"><h3>{_e(title)}</h3><p class="empty">No data</p></div>'
+    total = sum(count for _label, count in items)
+    largest = max(count for _label, count in items)
+    rows = "".join(
+        f"<tr><td>{_e(label)}</td>"
+        f'<td class="bar"><div style="width:{100 * count / largest:.1f}%"></div></td>'
+        f'<td class="n">{count:,}</td><td class="n">{100 * count / total:.1f}%</td></tr>'
+        for label, count in items
+    )
+    return f'<div class="mix"><h3>{_e(title)}</h3><table>{rows}</table></div>'
 
 
 def _geometry_section(stats: CatalogStats, map_html: str) -> str:
@@ -540,22 +575,13 @@ def _footer(stats: CatalogStats) -> str:
 # --- Figure rendering (matplotlib, inlined as base64 PNG) ----------------------
 
 
-def _mix_draw(title: str, items: list[tuple[str, int]]) -> Callable[[], None]:
-    """A zero-argument drawing closure for one mix panel (binds the loop variables)."""
-
-    def draw() -> None:
-        _mix_panel_draw(title, items)
-
-    return draw
-
-
-def _map_draw(catalog: pd.DataFrame) -> Callable[[], None]:
-    """A zero-argument drawing closure for the footprint world map."""
-
-    def draw() -> None:
-        _fig_map(catalog)
-
-    return draw
+def _safe_map(catalog: pd.DataFrame) -> str:
+    """The interactive map, degrading to a note on failure."""
+    try:
+        return render_map(catalog)
+    except Exception as exc:  # noqa: BLE001 - a failing map must not kill the report.
+        logger.warning("The footprint map could not be rendered: %s", exc)
+        return f'<p class="empty">The footprint map could not be rendered ({_e(exc)}).</p>'
 
 
 def _safe_figure(name: str, draw: Callable[[], None], *, dpi: int = _DEFAULT_FIGURE_DPI) -> str:
@@ -595,94 +621,6 @@ def _fig_volume(stats: CatalogStats) -> None:
     ax.xaxis.set_major_formatter(_DATE_FORMATTER("%m/%y"))
     ax.set_title(f"{stats.mission} — daily acquisitions (Bhoonidhi NISAR S-band)")
     plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
-
-
-def _mix_panel_draw(title: str, items: list[tuple[str, int]]) -> None:
-    """One mix panel: horizontal bars with counts."""
-    ax = plt.gcf().axes[0]
-    if not items:
-        ax.axis("off")
-        ax.text(0.5, 0.5, "No data", ha="center", va="center")
-        ax.set_title(title)
-        return
-    labels = [label for label, _count in items][::-1]
-    values = [count for _label, count in items][::-1]
-    ax.barh(labels, values, color="#2e7d32")
-    ax.set_title(title)
-    ax.set_xlabel("Acquisitions")
-    for tick, value in zip(ax.get_yticklabels(), values, strict=True):
-        tick.set_text(f"{tick.get_text()} ({value})")
-
-
-def _fig_map(catalog: pd.DataFrame) -> None:
-    """World map of every footprint, colored by product type."""
-    ax = plt.gcf().axes[0]
-    shapes: list[tuple[Any, str]] = []
-    for wkt, product in zip(catalog["geometry"], catalog.get("product_type", []), strict=True):
-        if not isinstance(wkt, str) or not wkt:
-            continue
-        try:
-            shape = shapely.wkt.loads(wkt)
-        except (ValueError, shapely.errors.ShapelyError):
-            continue
-        if not shape.is_empty:
-            shapes.append(
-                (shape, str(product) if product is not None and not pd.isna(product) else "?")
-            )
-
-    colors: dict[str, str] = {}
-    palette = ["#1f4e79", "#2e7d32", "#b26a00", "#7b1fa2", "#c62828", "#00838f"]
-    for product in sorted({product for _shape, product in shapes}):
-        colors[product] = palette[len(colors) % len(palette)]
-
-    land = _land_polygon()
-    if land is not None:
-        xs: list[float] = []
-        ys: list[float] = []
-        for geom in shapely.ops.unary_union([land]).geoms:
-            if isinstance(geom, shapely.geometry.Polygon):
-                exterior = list(geom.exterior.coords)
-                xs.extend(c[0] for c in exterior)
-                ys.extend(c[1] for c in exterior)
-        if xs:
-            ax.plot(xs, ys, color="#cccccc", linewidth=0.5)
-
-    def _rings(geom: Any) -> list[Any]:
-        """Every ring (exterior + interiors) of a Polygon or MultiPolygon."""
-        if isinstance(geom, shapely.geometry.Polygon):
-            return [geom.exterior] + list(geom.interiors)
-        if isinstance(geom, shapely.geometry.MultiPolygon):
-            return [ring for poly in geom.geoms for ring in _rings(poly)]
-        return []
-
-    for shape, product in shapes:
-        color = colors.get(product, "#888888")
-        rings = _rings(shape)
-        if rings:
-            for ring in rings:
-                coords = list(ring.coords)
-                ax.plot(
-                    [c[0] for c in coords],
-                    [c[1] for c in coords],
-                    color=color,
-                    linewidth=0.8,
-                    alpha=0.7,
-                )
-        elif isinstance(shape, shapely.geometry.Point):
-            ax.plot(shape.x, shape.y, marker=".", color=color, markersize=3)
-        # Any other geometry type is too rare to be worth rendering.
-
-    handles = [
-        matplotlib.lines.Line2D([0], [0], color=colors[product], label=product)
-        for product in sorted(colors)
-    ]
-    ax.legend(handles=handles, loc="upper left", fontsize=8)
-    ax.set_xlim(-180, 180)
-    ax.set_ylim(-90, 90)
-    ax.set_xlabel("Longitude")
-    ax.set_ylabel("Latitude")
-    ax.set_title("NISAR S-band footprints (Bhoonidhi) — one line per footprint edge")
-    ax.set_aspect("auto")
 
 
 __all__ = [
