@@ -40,6 +40,7 @@ import shapely
 import shapely.errors
 import shapely.geometry
 import shapely.wkt
+from numpy.typing import NDArray
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from bhoonidhi_metadata.profiles.nisar import parse_granule_name
@@ -301,10 +302,10 @@ def _sample_boundary(shape: shapely.geometry.BaseGeometry) -> list[tuple[float, 
 class _TrackPoints:
     """Track points as time-sorted numpy arrays (fast time-window slicing)."""
 
-    seconds: np.ndarray  # unix epoch
-    lons: np.ndarray
-    lats: np.ndarray
-    sids: np.ndarray
+    seconds: NDArray[np.float64]  # unix epoch
+    lons: NDArray[np.float64]
+    lats: NDArray[np.float64]
+    sids: NDArray[np.object_]
     names: dict[str, str]
 
 
@@ -371,8 +372,11 @@ def _match_granule(
 
 
 def _haversine_km_matrix(
-    lons: np.ndarray, lats: np.ndarray, blons: np.ndarray, blats: np.ndarray
-) -> np.ndarray:
+    lons: NDArray[np.float64],
+    lats: NDArray[np.float64],
+    blons: NDArray[np.float64],
+    blats: NDArray[np.float64],
+) -> NDArray[np.float64]:
     """Great-circle distances (km) between two sets of (lon, lat) points.
 
     Returns:
