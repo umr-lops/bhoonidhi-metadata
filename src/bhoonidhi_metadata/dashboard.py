@@ -11,10 +11,11 @@ configured.
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import html
 import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,12 @@ import yaml
 from pyarrow import parquet as pq
 
 logger = logging.getLogger(__name__)
+
+#: Standalone ``YYYYMMDD`` or ``YYYY-MM-DD`` tokens of a file name (candidate days).
+_DAY_TOKEN = re.compile(r"(?<![0-9A-Za-z])(\d{4})(-?)(\d{2})\2(\d{2})(?![0-9A-Za-z])")
+
+#: Threads reading Parquet footers: the cost is /scale latency, not CPU.
+_READ_THREADS = 8
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,7 @@ class CatalogInfo:
     description: str
     parquet_dir: Path
     report_url: str | None = None
+    pattern: str = "*.parquet"
 
 
 @dataclass(frozen=True)
@@ -48,7 +56,11 @@ class CatalogStats:
 
 
 def load_dashboard_config(path: Path) -> list[CatalogInfo]:
-    """Read the dashboard YAML: a ``catalogs`` list of name/description/parquet_dir/report_url.
+    """Read the dashboard YAML: a ``catalogs`` list of catalog entries.
+
+    Each entry holds ``name`` and ``parquet_dir``, plus the optional ``description``,
+    ``report_url`` and ``pattern`` (file glob, default ``*.parquet``; useful when one
+    directory mixes several families of files that must not be summed).
 
     Args:
         path: the dashboard configuration file.
@@ -74,20 +86,43 @@ def load_dashboard_config(path: Path) -> list[CatalogInfo]:
                 description=str(raw.get("description", "")),
                 parquet_dir=Path(str(raw["parquet_dir"])),
                 report_url=(str(raw["report_url"]) if raw.get("report_url") else None),
+                pattern=str(raw.get("pattern") or "*.parquet"),
             )
         )
     return entries
 
 
-def catalog_stats(parquet_dir: Path) -> CatalogStats:
+def _file_day(name: str) -> dt.date | None:
+    """First valid ``YYYYMMDD`` / ``YYYY-MM-DD`` token of a file name, or ``None``."""
+    for year, _, month, day in _DAY_TOKEN.findall(name):
+        try:
+            return dt.date(int(year), int(month), int(day))
+        except ValueError:
+            continue
+    return None
+
+
+def _file_rows_and_size(path: Path) -> tuple[int, int]:
+    """Row count (from the Parquet footer) and size in bytes of one file."""
+    rows = 0
+    try:
+        with pq.ParquetFile(path) as parquet:
+            rows = int(parquet.metadata.num_rows)
+    except Exception as exc:  # noqa: BLE001 - one unreadable file must not kill the page.
+        logger.warning("Could not read Parquet metadata of %s: %s", path, exc)
+    return rows, path.stat().st_size
+
+
+def catalog_stats(parquet_dir: Path, pattern: str = "*.parquet") -> CatalogStats:
     """Count files, span and rows of one catalog directory.
 
     Row counts come from the Parquet file *metadata* (fast, no data read). The span comes
-    from the ``YYYYMMDD`` token in the file names when present, else from file mtimes is not
-    used (the catalog is only as good as its naming convention).
+    from the first ``YYYYMMDD`` or ``YYYY-MM-DD`` token in the file names; files without one
+    are counted but do not contribute to the span.
 
     Args:
         parquet_dir: directory of ``*.parquet`` files.
+        pattern: glob (non recursive) selecting the files of the catalog.
 
     Returns:
         The :class:`CatalogStats`; ``readable`` is ``False`` (and everything zero/``None``)
@@ -95,26 +130,16 @@ def catalog_stats(parquet_dir: Path) -> CatalogStats:
     """
     if not parquet_dir.is_dir():
         return CatalogStats(0, None, None, 0, 0.0, readable=False)
-    files = sorted(parquet_dir.glob("*.parquet"))
-    days: list[dt.date] = []
-    rows = 0
-    size = 0
-    for path in files:
-        try:
-            rows += pq.ParquetFile(path).metadata.num_rows
-        except Exception as exc:  # noqa: BLE001 - one unreadable file must not kill the page.
-            logger.warning("Could not read Parquet metadata of %s: %s", path, exc)
-        size += path.stat().st_size
-        stem = path.name[: -len(".parquet")] if path.name.endswith(".parquet") else path.name
-        token = stem.rsplit("_", 1)[-1]
-        with contextlib.suppress(ValueError):
-            days.append(dt.datetime.strptime(token, "%Y%m%d").date())
+    files = sorted(parquet_dir.glob(pattern))
+    with ThreadPoolExecutor(max_workers=_READ_THREADS) as pool:
+        measured = list(pool.map(_file_rows_and_size, files))
+    days = [day for path in files if (day := _file_day(path.name)) is not None]
     return CatalogStats(
         n_files=len(files),
         first_day=min(days) if days else None,
         last_day=max(days) if days else None,
-        n_rows=rows,
-        size_mb=size / 1024 / 1024,
+        n_rows=sum(rows for rows, _ in measured),
+        size_mb=sum(size for _, size in measured) / 1024 / 1024,
         readable=True,
     )
 
@@ -131,7 +156,7 @@ def render_dashboard(entries: list[CatalogInfo], *, generated_at: dt.datetime) -
     """
     rows_html: list[str] = []
     for entry in entries:
-        stats = catalog_stats(entry.parquet_dir)
+        stats = catalog_stats(entry.parquet_dir, entry.pattern)
         if not stats.readable:
             state = '<td class="warn">directory not found</td>'
             span = "—"

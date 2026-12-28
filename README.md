@@ -130,9 +130,9 @@ bhoonidhi-metadata cyclones \
   --max-dt-hours 72
 ```
 
-A granule is colocalized with a cyclone when the minimum footprint-to-track distance is below
-`--max-dist-km` **and** the minimum time offset between the granule center and a track point is
-below `--max-dt-hours`. The CSV export mirrors the reference
+A granule is colocalized with a cyclone when at least one track point is **both** within
+`--max-dist-km` of the footprint and within `--max-dt-hours` of the granule center time;
+`dtk_min_dist_km` (km) and `dtk_dt_min` (signed, hours) are the minima over these points. The CSV export mirrors the reference
 `nisar_datatakes_close_to_tc.csv` columns:
 `granule_id, cyclone_name, cyclone_year, sid, datatake_id, dtk_min_dist_km, dtk_dt_min`.
 
@@ -150,7 +150,9 @@ below `--max-dt-hours`. The CSV export mirrors the reference
 Render a self-contained HTML **index page** over the Ifremer SAR metadata catalogs (BIOMASS,
 Sentinel-1, RADARSAT-2, RCM, ALOS-2, NISAR L-band, NISAR S-band). Each catalog is described by a
 YAML entry; the page reads the Parquet *metadata* (not the data) to count files, rows and the
-date span, and links to each catalog's HTML report when one is configured.
+date span, and links to each catalog's HTML report when one is configured. An entry may set `pattern` (file
+glob, default `*.parquet`) when a directory mixes several families of files, e.g.
+`biomass_l1b_raw_*.parquet`.
 
 ```bash
 bhoonidhi-metadata dashboard \

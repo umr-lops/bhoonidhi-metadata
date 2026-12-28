@@ -52,6 +52,42 @@ def test_catalog_stats(tmp_path: Path) -> None:
     assert stats.size_mb > 0
 
 
+def test_catalog_stats_pattern_and_inner_day_token(tmp_path: Path) -> None:
+    """BIOMASS layout: two file families in one directory, day token not at the end."""
+    source = _write_catalog(tmp_path, "src", [dt.date(2026, 7, 14)], rows_per_day=3)
+    content = next(source.glob("*.parquet")).read_bytes()
+    mixed = tmp_path / "biomass"
+    mixed.mkdir()
+    for family in ("raw", "filtered"):
+        for day in ("20260714", "20260716"):
+            (mixed / f"biomass_l1b_{family}_{day}_{day}_sea10.parquet").write_bytes(content)
+    stats = dashboard.catalog_stats(mixed, "biomass_l1b_raw_*.parquet")
+    assert stats.n_files == 2
+    assert stats.n_rows == 6
+    assert stats.first_day == dt.date(2026, 7, 14)
+    assert stats.last_day == dt.date(2026, 7, 16)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("NISAR_ocean_20260714.parquet", dt.date(2026, 7, 14)),
+        ("s1_2014-10-03.parquet", dt.date(2014, 10, 3)),
+        ("biomass_l1b_raw_20251121_20251121_sea10.parquet", dt.date(2025, 11, 21)),
+        ("no_day_20269999.parquet", None),
+    ],
+)
+def test_file_day(name: str, expected: dt.date | None) -> None:
+    assert dashboard._file_day(name) == expected
+
+
+def test_catalog_stats_unreadable_and_undated_files(tmp_path: Path) -> None:
+    (tmp_path / "broken_99999999.parquet").write_bytes(b"not parquet")
+    stats = dashboard.catalog_stats(tmp_path)
+    assert (stats.n_files, stats.n_rows) == (1, 0)
+    assert stats.first_day is None
+
+
 def test_catalog_stats_missing_dir() -> None:
     stats = dashboard.catalog_stats(Path("/nonexistent/nowhere"))
     assert stats.readable is False
@@ -70,7 +106,7 @@ def test_load_dashboard_config(tmp_path: Path) -> None:
                         "parquet_dir": "/scale/data/bh",
                         "report_url": "http://tmp/nisar.html",
                     },
-                    {"name": "S1", "parquet_dir": "/scale/data/s1"},
+                    {"name": "S1", "parquet_dir": "/scale/data/s1", "pattern": "s1_*.parquet"},
                 ]
             }
         ),
@@ -81,6 +117,8 @@ def test_load_dashboard_config(tmp_path: Path) -> None:
     assert entries[0].name == "NISAR S-band"
     assert entries[0].report_url == "http://tmp/nisar.html"
     assert entries[1].report_url is None
+    assert entries[0].pattern == "*.parquet"
+    assert entries[1].pattern == "s1_*.parquet"
 
 
 def test_load_dashboard_config_malformed(tmp_path: Path) -> None:
