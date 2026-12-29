@@ -108,10 +108,47 @@ def test_search_splits_when_cap_reached() -> None:
     assert session.calls[2]["json"]["datetime"] == "2026-07-18T00:00:00Z/2026-07-20T23:59:59Z"
 
 
-def test_search_single_day_cap_warns_but_returns() -> None:
-    client, _ = _client([FakeResponse(200, _collection(500))])
-    items = client.search(["C1"], dt.date(2026, 7, 14), dt.date(2026, 7, 14))
-    assert len(items) == 500
+def _items(first: int, last: int) -> dict[str, Any]:
+    features = [{"type": "Feature", "id": f"g{i}"} for i in range(first, last)]
+    return {"type": "FeatureCollection", "features": features}
+
+
+def test_search_single_day_cap_splits_within_the_day() -> None:
+    client, session = _client(
+        [
+            FakeResponse(200, _items(0, 500)),  # whole day, truncated
+            FakeResponse(200, _items(0, 261)),  # morning
+            FakeResponse(200, _items(260, 524)),  # afternoon, g260 spans the middle
+        ]
+    )
+    items = client.search(["C1"], dt.date(2026, 9, 10), dt.date(2026, 9, 10))
+    assert sorted(i["id"] for i in items) == sorted(f"g{i}" for i in range(524))
+    assert [c["json"]["datetime"] for c in session.calls[1:]] == [
+        "2026-09-10T00:00:00Z/2026-09-10T11:59:59Z",
+        "2026-09-10T11:59:59Z/2026-09-10T23:59:59Z",
+    ]
+
+
+def test_search_within_day_recurses() -> None:
+    client, session = _client(
+        [
+            FakeResponse(200, _items(0, 500)),
+            FakeResponse(200, _items(0, 500)),  # morning capped too
+            FakeResponse(200, _items(0, 300)),
+            FakeResponse(200, _items(300, 600)),
+            FakeResponse(200, _items(600, 700)),
+        ]
+    )
+    items = client.search(["C1"], dt.date(2026, 9, 10), dt.date(2026, 9, 10))
+    assert len(items) == 700
+    assert len(session.calls) == 5
+
+
+def test_search_within_day_stops_and_warns(caplog: pytest.LogCaptureFixture) -> None:
+    client, _ = _client([FakeResponse(200, _items(0, 2)) for _ in range(5000)])
+    items = client.search(["C1"], dt.date(2026, 9, 10), dt.date(2026, 9, 10), limit=2)
+    assert len(items) == 2
+    assert "may be incomplete" in caplog.text
 
 
 def test_search_rejects_inverted_window() -> None:
