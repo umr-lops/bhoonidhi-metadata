@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 #: :meth:`BhoonidhiClient.search`); the API clamps ``limit`` to this value anyway.
 MAX_PAGE_LIMIT = 500
 
+#: Shortest window (seconds) still split when a single day hits the cap.
+_MIN_SPLIT_S = 60
+
 #: The catalogue answers HTTP 404 with a JSON error body when a search matches nothing; that is
 #: a legitimate empty result, not a missing endpoint.
 _EMPTY_MARKERS = ("NO RESULTS FOUND", "No results found")
@@ -98,8 +101,9 @@ class BhoonidhiClient:
 
         A single query answers at most ``limit`` items (the API clamps ``limit`` to 500). When
         the cap is reached the window is split in half on calendar-day boundaries and the two
-        halves are searched recursively, so no match escapes the result set without relying on
-        the catalogue's ``rel="next"`` pagination links (observed to be incomplete in the
+        halves are searched recursively; a single day at the cap is split further by time of
+        day (see :meth:`_search_within_day`). No match escapes the result set, without relying
+        on the catalogue's ``rel="next"`` pagination links (observed to be incomplete in the
         deployed version of the API).
 
         Args:
@@ -129,13 +133,9 @@ class BhoonidhiClient:
             return items
 
         if start == end:
-            logger.warning(
-                "Bhoonidhi search returned the %d-item cap for the single day %s; the result "
-                "may be incomplete. Re-run with a smaller window or report it to NRSc.",
-                cap,
-                start,
-            )
-            return items
+            day_start = dt.datetime.combine(start, dt.time(0, 0, 0))
+            day_end = dt.datetime.combine(start, dt.time(23, 59, 59))
+            return self._search_within_day(body, day_start, day_end, items)
 
         mid = start + (end - start) // 2
         left = self.search(collections, start, mid, intersects=intersects, limit=cap)
@@ -154,6 +154,46 @@ class BhoonidhiClient:
         return left + right
 
     # -- internals ----------------------------------------------------------
+
+    def _search_within_day(
+        self,
+        body: dict[str, Any],
+        start: dt.datetime,
+        end: dt.datetime,
+        capped: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Split a window of at most one day whose query returned the cap (``capped``).
+
+        Both halves include the middle instant, so an item there cannot be lost; items found
+        in both halves are kept once. A window too short to split is returned as is, with a
+        warning.
+        """
+        if (end - start).total_seconds() <= _MIN_SPLIT_S:
+            logger.warning(
+                "Bhoonidhi search returned the %d-item cap between %s and %s; the result may "
+                "be incomplete.",
+                len(capped),
+                start,
+                end,
+            )
+            return capped
+
+        mid = (start + (end - start) / 2).replace(microsecond=0)
+        unique: dict[str, dict[str, Any]] = {}
+        for low, high in ((start, mid), (mid, end)):
+            window = f"{low:%Y-%m-%dT%H:%M:%SZ}/{high:%Y-%m-%dT%H:%M:%SZ}"
+            items = self._search_once({**body, "datetime": window}, window=(low, high))
+            if len(items) >= body["limit"]:
+                items = self._search_within_day(body, low, high, items)
+            unique.update((str(item["id"]), item) for item in items)
+        logger.info(
+            "Bhoonidhi search hit the %d-item cap within %s..%s; the split returned %d item(s).",
+            body["limit"],
+            start,
+            end,
+            len(unique),
+        )
+        return list(unique.values())
 
     def _search_once(
         self, body: dict[str, Any], window: tuple[dt.date, dt.date]

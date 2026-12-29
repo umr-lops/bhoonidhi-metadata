@@ -77,7 +77,8 @@ dropping rows a degraded search no longer returns.
 
 The Bhoonidhi API answers at most 500 items per `search` call and its `rel="next"` pagination
 links are unreliable, so a window whose result set hits the 500-item cap is **searched by
-splitting the time window in half** and recursing — no match escapes the result set.
+splitting the time window in half** and recursing, down to parts of a day when a single day
+reaches the cap — no match escapes the result set.
 
 | Option            | Required | Description                                                        |
 |-------------------|----------|--------------------------------------------------------------------|
