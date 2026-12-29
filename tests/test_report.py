@@ -1,23 +1,13 @@
-"""Tests of the HTML report figures (regression guards for the matplotlib helpers)."""
+"""Tests of the HTML report."""
 
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Generator
 
-import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pytest
 
 from bhoonidhi_metadata import report
-
-
-@pytest.fixture(autouse=True)
-def _close_figures() -> Generator[None, None, None]:
-    yield
-    plt.close("all")
 
 
 def _stats_with_per_day(
@@ -51,31 +41,6 @@ def _stats_with_per_day(
         geom_land=10,
         geom_ocean=104,
     )
-
-
-def test_fig_volume_renders_without_overflow() -> None:
-    """The x-axis must use matplotlib date units, not raw epoch seconds.
-
-    Regression: plotting Unix-seconds timestamps under a DateFormatter raised
-    ``OverflowError: int too big to convert`` when the ticks were rendered.
-    """
-    matplotlib.use("Agg")
-    fig, _ax = plt.subplots(figsize=(9, 4.5))
-    try:
-        # Force tick labels so the date formatter actually runs (the failure path).
-        report._fig_volume(_stats_with_per_day())
-        fig.canvas.draw()
-    finally:
-        plt.close(fig)
-
-
-def test_fig_volume_empty() -> None:
-    matplotlib.use("Agg")
-    fig, _ax = plt.subplots(figsize=(9, 4.5))
-    try:
-        report._fig_volume(_stats_with_per_day(per_day=[]))
-    finally:
-        plt.close(fig)
 
 
 def test_polarization_counts_reads_parquet_arrays() -> None:

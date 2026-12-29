@@ -2,8 +2,9 @@
 
 Reads every ``*.parquet`` file of a catalog directory, aggregates statistics (daily volume,
 product/mode/polarization mixes, geometry quality) and renders a self-contained HTML page
-(inline CSS and JavaScript, the volume figure as a base64 PNG). The footprint map is interactive
-(see :mod:`bhoonidhi_metadata.footprint_map`); only its background tiles come from the network.
+(inline CSS and JavaScript). The daily volume (:mod:`bhoonidhi_metadata.daily_chart`) and the
+footprint map (:mod:`bhoonidhi_metadata.footprint_map`) are interactive; only the background tiles
+of the map come from the network.
 """
 
 from __future__ import annotations
@@ -11,26 +12,19 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import html
-import io
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
-import matplotlib
-
-matplotlib.use("Agg")  # headless: the report is rendered on the HPC without a display.
-
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 import shapely.errors
 import shapely.geometry
 import shapely.ops
 import shapely.wkt
 
+from bhoonidhi_metadata.daily_chart import polarization_label, render_daily_chart
 from bhoonidhi_metadata.footprint_map import render_map
 
 logger = logging.getLogger(__name__)
@@ -41,20 +35,6 @@ _NISAR_LOGO_PATH = _ASSETS_DIR / "nisar_logo.png"
 _LAND_GEOJSON_PATH = _ASSETS_DIR / "land_110m.geojson"
 
 _NISAR_LOGO_DATA_URI: str | None = None
-_DEFAULT_FIGURE_DPI = 110
-
-#: Matplotlib style shared by every figure of the report.
-_FIG_STYLE: dict[str, Any] = {
-    "figure.facecolor": "white",
-    "axes.facecolor": "white",
-    "axes.edgecolor": "#444444",
-    "axes.labelcolor": "#222222",
-    "text.color": "#222222",
-    "xtick.color": "#444444",
-    "ytick.color": "#444444",
-    "axes.grid": True,
-    "grid.color": "#e0e0e0",
-}
 
 
 def _nisar_logo_data_uri() -> str | None:
@@ -150,8 +130,8 @@ def render_report_html(stats: CatalogStats, *, catalog: pd.DataFrame | None = No
 
     Args:
         stats: the aggregated catalog statistics to render.
-        catalog: optional combined record frame; when given, the footprint world map is drawn
-            from its ``geometry`` column.
+        catalog: optional combined record frame; when given, the daily chart and the footprint
+            map are drawn from it.
 
     Returns:
         The full HTML page as a string (UTF-8; styles, scripts and data are inlined, only the
@@ -162,7 +142,7 @@ def render_report_html(stats: CatalogStats, *, catalog: pd.DataFrame | None = No
         _head(),
         _header(stats),
         _kpi_cards(stats),
-        _volume_section(stats, _safe_figure("volume", lambda: _fig_volume(stats))),
+        _volume_section(stats, _safe_fragment("daily chart", render_daily_chart, catalog)),
     ]
     parts.append(
         _mix_section(
@@ -175,11 +155,7 @@ def render_report_html(stats: CatalogStats, *, catalog: pd.DataFrame | None = No
         )
     )
     has_geom = catalog is not None and not catalog.empty and "geometry" in catalog.columns
-    if has_geom:
-        assert catalog is not None
-        map_html = _safe_map(catalog)
-    else:
-        map_html = ""
+    map_html = _safe_fragment("footprint map", render_map, catalog) if has_geom else ""
     parts.append(_geometry_section(stats, map_html))
     parts.append(_footer(stats))
     parts.append("</body>\n</html>\n")
@@ -361,13 +337,7 @@ def _polarization_counts(frame: pd.DataFrame) -> list[tuple[str, int]]:
         return []
     counts: dict[str, int] = {}
     for value in frame["polarization"]:
-        # Parquet list columns come back as numpy arrays.
-        if isinstance(value, str):
-            label = value
-        elif isinstance(value, (list, tuple, np.ndarray)):
-            label = "/".join(str(item) for item in value)
-        else:
-            continue
+        label = polarization_label(value)
         if label:
             counts[label] = counts.get(label, 0) + 1
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
@@ -572,55 +542,17 @@ def _footer(stats: CatalogStats) -> str:
     )
 
 
-# --- Figure rendering (matplotlib, inlined as base64 PNG) ----------------------
-
-
-def _safe_map(catalog: pd.DataFrame) -> str:
-    """The interactive map, degrading to a note on failure."""
+def _safe_fragment(
+    name: str, render: Callable[[pd.DataFrame], str], catalog: pd.DataFrame | None
+) -> str:
+    """An interactive part of the page, degrading to a note on failure."""
+    if catalog is None:
+        return ""
     try:
-        return render_map(catalog)
-    except Exception as exc:  # noqa: BLE001 - a failing map must not kill the report.
-        logger.warning("The footprint map could not be rendered: %s", exc)
-        return f'<p class="empty">The footprint map could not be rendered ({_e(exc)}).</p>'
-
-
-def _safe_figure(name: str, draw: Callable[[], None], *, dpi: int = _DEFAULT_FIGURE_DPI) -> str:
-    """Render ``draw`` into a base64-PNG ``<figure>``, degrading to a note on failure."""
-    try:
-        with matplotlib.rc_context(cast(Any, _FIG_STYLE)):
-            fig, _ax = plt.subplots(figsize=(9, 4.5))
-            draw()
-            buf = io.BytesIO()
-            fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
-            plt.close(fig)
-        data = base64.b64encode(buf.getvalue()).decode("ascii")
-        return f'<figure><img alt="{_e(name)}" src="data:image/png;base64,{data}"></figure>'
-    except Exception as exc:  # noqa: BLE001 - a failing figure must not kill the report.
-        logger.warning("Figure %r could not be rendered: %s", name, exc)
-        return f'<p class="empty">Figure "{_e(name)}" could not be rendered ({_e(exc)}).</p>'
-
-
-# matplotlib's date helpers ship no type stubs.
-_DATE_FORMATTER: Any = mdates.DateFormatter
-_DATE2NUM: Any = mdates.date2num
-
-
-def _fig_volume(stats: CatalogStats) -> None:
-    """Daily acquisition volume as a bar chart."""
-    ax = plt.gcf().axes[0]
-    if not stats.per_day:
-        ax.axis("off")
-        ax.text(0.5, 0.5, "No per-day data", ha="center", va="center")
-        return
-    # Matplotlib date units (days since 0001-01-01), not epoch seconds: the DateFormatter
-    # below would overflow trying to convert a raw Unix timestamp.
-    days = [_DATE2NUM(day) for day, _count in stats.per_day]
-    counts = [count for _day, count in stats.per_day]
-    ax.bar(days, counts, width=0.8, color="#1f4e79")
-    ax.set_ylabel("Acquisitions")
-    ax.xaxis.set_major_formatter(_DATE_FORMATTER("%m/%y"))
-    ax.set_title(f"{stats.mission} — daily acquisitions (Bhoonidhi NISAR S-band)")
-    plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
+        return render(catalog)
+    except Exception as exc:  # noqa: BLE001 - one failing part must not kill the report.
+        logger.warning("The %s could not be rendered: %s", name, exc)
+        return f'<p class="empty">The {_e(name)} could not be rendered ({_e(exc)}).</p>'
 
 
 __all__ = [
